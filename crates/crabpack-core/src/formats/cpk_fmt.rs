@@ -13,6 +13,7 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
+use lzma_rust2::filter::bcj::{BcjReader, BcjWriter};
 use lzma_rust2::{Lzma2Options, Lzma2Reader, Lzma2Writer};
 use pbkdf2::pbkdf2_hmac;
 use rayon::prelude::*;
@@ -39,6 +40,8 @@ struct CpkBlockMeta {
     raw_len: u32,
     comp_len: u32,
     blake3: [u8; 32],
+    #[serde(default)]
+    bcj_x86: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,7 +154,48 @@ fn u8_to_codec(b: u8) -> CodecKind {
     }
 }
 
-fn compress_chunk(data: &[u8], codec: CodecKind, level: CompressionLevel, dict_bytes: u32) -> CrabResult<Vec<u8>> {
+fn is_cpk_exec_ext(path: &str) -> bool {
+    matches!(
+        Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("exe")
+            | Some("dll")
+            | Some("sys")
+            | Some("sfx")
+            | Some("drv")
+            | Some("ocx")
+            | Some("efi")
+            | Some("so")
+            | Some("pyd")
+    )
+}
+
+fn cpk_lzma_dict(level: CompressionLevel, gov: &ResourceGovernor) -> u32 {
+    let mib = 1024 * 1024;
+    let want = match level {
+        CompressionLevel::Store => 64 * 1024,
+        CompressionLevel::Fastest => mib,
+        CompressionLevel::Fast => 4 * mib,
+        CompressionLevel::Normal => 16 * mib,
+        CompressionLevel::Maximum | CompressionLevel::Ultra => 32 * mib,
+    };
+    if gov.eco_mode {
+        want.min(gov.lzma_dict_bytes.max(4 * mib))
+    } else {
+        want
+    }
+}
+
+fn compress_chunk(
+    data: &[u8],
+    codec: CodecKind,
+    level: CompressionLevel,
+    dict_bytes: u32,
+    use_bcj: bool,
+) -> CrabResult<Vec<u8>> {
     if level == CompressionLevel::Store || codec == CodecKind::Store {
         return Ok(data.to_vec());
     }
@@ -166,38 +210,66 @@ fn compress_chunk(data: &[u8], codec: CodecKind, level: CompressionLevel, dict_b
             Ok(enc.finish()?)
         }
         _ => {
+            let filtered_storage;
+            let input_slice = if use_bcj {
+                let mut tmp = Vec::with_capacity(data.len());
+                {
+                    let mut bcj = BcjWriter::new_x86(Cursor::new(&mut tmp), 0);
+                    bcj.write_all(data)?;
+                    bcj.finish()?;
+                }
+                filtered_storage = tmp;
+                filtered_storage.as_slice()
+            } else {
+                data
+            };
             let mut opts = Lzma2Options::with_preset(level.lzma_preset());
-            opts.lzma_options.dict_size = dict_bytes.clamp(64 * 1024, 32 * 1024 * 1024);
-            let mut out = Vec::with_capacity(data.len() / 2);
+            opts.lzma_options.dict_size = dict_bytes.clamp(64 * 1024, 64 * 1024 * 1024);
+            let mut out = Vec::with_capacity(input_slice.len() / 2);
             let mut w = Lzma2Writer::new(&mut out, opts);
-            w.write_all(data)?;
+            w.write_all(input_slice)?;
             w.finish()?;
             Ok(out)
         }
     }
 }
 
-fn decompress_chunk(data: &[u8], codec: CodecKind, raw_len: usize) -> CrabResult<Vec<u8>> {
-    match codec {
-        CodecKind::Store => Ok(data.to_vec()),
+fn decompress_chunk(
+    data: &[u8],
+    codec: CodecKind,
+    raw_len: usize,
+    bcj_x86: bool,
+) -> CrabResult<Vec<u8>> {
+    let decoded = match codec {
+        CodecKind::Store => data.to_vec(),
         CodecKind::Lz4 => lz4_flex::block::decompress_size_prepended(data)
-            .map_err(|e| CrabError::Corrupt(format!("CPK LZ4 decode: {e}"))),
+            .map_err(|e| CrabError::Corrupt(format!("CPK LZ4 decode: {e}")))?,
         CodecKind::Deflate => {
             let mut dec = DeflateDecoder::new(data);
             let mut out = Vec::with_capacity(raw_len);
             dec.read_to_end(&mut out)?;
-            Ok(out)
+            out
         }
         CodecKind::Lzma2 => {
-            let mut dec = Lzma2Reader::new(Cursor::new(data), 32 * 1024 * 1024, None);
+            let mut dec = Lzma2Reader::new(Cursor::new(data), 64 * 1024 * 1024, None);
             let mut out = Vec::with_capacity(raw_len);
             dec.read_to_end(&mut out)?;
-            Ok(out)
+            out
         }
-        _ => Err(CrabError::Unsupported(format!(
-            "unsupported CPK codec {}",
-            codec.label()
-        ))),
+        _ => {
+            return Err(CrabError::Unsupported(format!(
+                "unsupported CPK codec {}",
+                codec.label()
+            )));
+        }
+    };
+    if bcj_x86 {
+        let mut unbcj = Vec::with_capacity(decoded.len());
+        let mut r = BcjReader::new_x86(Cursor::new(&decoded), 0);
+        r.read_to_end(&mut unbcj)?;
+        Ok(unbcj)
+    } else {
+        Ok(decoded)
     }
 }
 
@@ -405,13 +477,26 @@ pub fn create(
     struct PendingChunk {
         raw: Vec<u8>,
         records: Vec<(usize, u32)>, // (file_record_idx, offset_in_block)
+        has_exec: bool,
     }
 
     let mut file_records = Vec::with_capacity(items.len());
     let mut chunks: Vec<PendingChunk> = Vec::new();
     let mut cur_raw = Vec::new();
     let mut cur_recs: Vec<(usize, u32)> = Vec::new();
-    let chunk_cap = gov.solid_chunk_bytes.max(128 * 1024);
+    let mut cur_exec = false;
+    let chunk_cap = if codec == CodecKind::Lzma2 {
+        if gov.eco_mode {
+            4 * 1024 * 1024
+        } else if matches!(opts.level, CompressionLevel::Maximum | CompressionLevel::Ultra) {
+            32 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        }
+    } else {
+        gov.solid_chunk_bytes.max(128 * 1024)
+    };
+    let dict_size = cpk_lzma_dict(opts.level, &gov);
 
     let mut read_done = 0u64;
     for (idx, item) in items.iter().enumerate() {
@@ -457,6 +542,7 @@ pub fn create(
             chunks.push(PendingChunk {
                 raw: data,
                 records: vec![(rec_idx, 0)],
+                has_exec: is_cpk_exec_ext(&item.archive_path),
             });
             continue;
         }
@@ -465,8 +551,11 @@ pub fn create(
             chunks.push(PendingChunk {
                 raw: std::mem::take(&mut cur_raw),
                 records: std::mem::take(&mut cur_recs),
+                has_exec: cur_exec,
             });
+            cur_exec = false;
         }
+        cur_exec |= is_cpk_exec_ext(&item.archive_path);
         let off = cur_raw.len() as u32;
         cur_raw.extend_from_slice(&data);
         cur_recs.push((rec_idx, off));
@@ -475,6 +564,7 @@ pub fn create(
         chunks.push(PendingChunk {
             raw: cur_raw,
             records: cur_recs,
+            has_exec: cur_exec,
         });
     }
 
@@ -492,13 +582,16 @@ pub fn create(
 
     let comp_done = Arc::new(AtomicU64::new(0));
     let total_chunks = chunks.len().max(1);
-    let compressed_blocks: Vec<CrabResult<(Vec<u8>, u32, [u8; 32])>> = pool.install(|| {
+    let compressed_blocks: Vec<CrabResult<(Vec<u8>, u32, [u8; 32], bool)>> = pool.install(|| {
         chunks
             .par_iter()
             .enumerate()
             .map(|(blk_idx, chunk)| {
                 check_cancel(cancel)?;
-                let mut comp = compress_chunk(&chunk.raw, codec, opts.level, gov.lzma_dict_bytes)?;
+                let use_bcj = codec == CodecKind::Lzma2
+                    && opts.level != CompressionLevel::Store
+                    && chunk.has_exec;
+                let mut comp = compress_chunk(&chunk.raw, codec, opts.level, dict_size, use_bcj)?;
                 if let Some(key) = &derived_key {
                     let nonce = make_nonce(&nonce_base, blk_idx as u64);
                     comp = encrypt_bytes(key, &nonce, &comp)?;
@@ -516,7 +609,7 @@ pub fn create(
                     bytes_total,
                     start,
                 );
-                Ok((comp, chunk.raw.len() as u32, hash))
+                Ok((comp, chunk.raw.len() as u64 as u32, hash, use_bcj))
             })
             .collect()
     });
@@ -533,7 +626,7 @@ pub fn create(
     let mut bytes_done = 0u64;
 
     for (idx, res) in compressed_blocks.into_iter().enumerate() {
-        let (comp, raw_len, hash) = res?;
+        let (comp, raw_len, hash, bcj_x86) = res?;
         let offset = out.stream_position()?;
         out.write_all(&comp)?;
         if opts.recovery_parity {
@@ -560,6 +653,7 @@ pub fn create(
             raw_len,
             comp_len: comp.len() as u32,
             blake3: hash,
+            bcj_x86,
         });
     }
 
@@ -641,7 +735,7 @@ fn decode_block(
     } else {
         comp
     };
-    decompress_chunk(&plain_comp, hdr.codec, blk.raw_len as usize)
+    decompress_chunk(&plain_comp, hdr.codec, blk.raw_len as usize, blk.bcj_x86)
 }
 
 pub fn extract(

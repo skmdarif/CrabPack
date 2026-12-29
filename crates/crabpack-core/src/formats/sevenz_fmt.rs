@@ -325,6 +325,51 @@ pub fn extract(
     Ok(extracted)
 }
 
+fn is_executable_ext(path: &str) -> bool {
+    matches!(
+        Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("exe")
+            | Some("dll")
+            | Some("sys")
+            | Some("sfx")
+            | Some("drv")
+            | Some("ocx")
+            | Some("cpl")
+            | Some("scr")
+            | Some("efi")
+            | Some("pyd")
+            | Some("so")
+            | Some("bin")
+    )
+}
+
+fn target_dict_size(level: CompressionLevel, eco_mode: bool, total_ram_mb: u64) -> u32 {
+    let mib = 1024 * 1024;
+    let raw = match level {
+        CompressionLevel::Store => 64 * 1024,
+        CompressionLevel::Fastest => mib,
+        CompressionLevel::Fast => 4 * mib,
+        CompressionLevel::Normal => 16 * mib,
+        CompressionLevel::Maximum => 32 * mib,
+        CompressionLevel::Ultra => {
+            if total_ram_mb >= 12288 {
+                64 * mib
+            } else {
+                32 * mib
+            }
+        }
+    };
+    if eco_mode {
+        raw.min(8 * mib)
+    } else {
+        raw
+    }
+}
+
 pub fn create(
     inputs: &[PathBuf],
     output_path: &Path,
@@ -356,11 +401,14 @@ pub fn create(
     if opts.level == CompressionLevel::Store {
         methods.push(EncoderConfiguration::new(EncoderMethod::COPY));
     } else {
+        let dict_size = target_dict_size(opts.level, opts.eco_mode, gov.total_ram_mb);
+        let mt_chunk = (dict_size as u64 * 2).max(32 * 1024 * 1024);
         let mut lzma2 = Lzma2Options::from_level_mt(
             opts.level.lzma_preset(),
             gov.max_threads as u32,
-            gov.solid_chunk_bytes as u64,
+            mt_chunk,
         );
+        lzma2.set_dictionary_size(dict_size);
         lzma2.set_progress(shared_progress.clone());
         if let Some(c) = cancel {
             lzma2.set_cancellation(c.0.clone());
@@ -369,6 +417,11 @@ pub fn create(
             EncoderConfiguration::new(EncoderMethod::LZMA2)
                 .with_options(sevenz_rust2::encoder_options::EncoderOptions::Lzma2(lzma2)),
         );
+
+        let has_exec = items.iter().any(|i| !i.is_dir && is_executable_ext(&i.archive_path));
+        if has_exec {
+            methods.push(EncoderConfiguration::new(EncoderMethod::BCJ_X86_FILTER));
+        }
     }
     writer.set_content_methods(methods);
 
@@ -379,7 +432,13 @@ pub fn create(
         let mut batch_readers = Vec::new();
         let mut batch_bytes = 0u64;
         let mut queued_bytes = 0u64;
-        let flush_limit = (gov.solid_chunk_bytes as u64 * 4).max(4 * 1024 * 1024);
+        let flush_limit = if opts.eco_mode {
+            16 * 1024 * 1024
+        } else if opts.level == CompressionLevel::Ultra {
+            128 * 1024 * 1024
+        } else {
+            64 * 1024 * 1024
+        };
 
         let flush_batch = |writer: &mut ArchiveWriter<File>,
                            entries: Vec<SzEntry>,
