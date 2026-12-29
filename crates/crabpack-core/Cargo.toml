@@ -1,0 +1,30 @@
+[package]
+name = "crabpack-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+ar.workspace = true
+blake3.workspace = true
+bzip2-rs.workspace = true
+cab.workspace = true
+chrono.workspace = true
+crc32fast.workspace = true
+delharc.workspace = true
+flate2.workspace = true
+globset.workspace = true
+lz4_flex.workspace = true
+lzma-rust2.workspace = true
+pbkdf2.workspace = true
+rayon.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sevenz-rust2.workspace = true
+sha2.workspace = true
+sysinfo.workspace = true
+tar.workspace = true
+walkdir.workspace = true
+zip.workspace = true

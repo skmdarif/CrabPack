@@ -1,0 +1,18 @@
+[package]
+name = "crabpack-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "crabpack-setup"
+path = "src/main.rs"
+
+[dependencies]
+crabpack-core = { path = "../crabpack-core" }
+egui.workspace = true
+eframe.workspace = true
+flate2.workspace = true
+
+[build-dependencies]
+flate2.workspace = true

@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/crabpack-core",
+    "crates/crabpack-cli",
+    "crates/crabpack-ui",
+    "crates/crabpack-setup",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+aes-gcm = "0.11.1"
+ar = "0.9.0"
+blake3 = "1.8.9"
+bzip2-rs = "0.1.2"
+cab = "0.6.0"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6.10", features = ["derive"] }
+crc32fast = "1.5.6"
+ctrlc = "3.5.4"
+delharc = "0.8.0"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.38.1"
+egui_extras = "0.38.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+globset = "0.4.22"
+lz4_flex = "0.14.2"
+lzma-rust2 = { version = "0.27.0", features = ["encoder", "xz"] }
+pbkdf2 = { version = "0.13.0", features = ["hmac", "sha2"] }
+rayon = "1.12.0"
+rfd = "0.18.0"
+ruzstd = "0.9.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["aes256", "compress", "deflate", "lz4", "ppmd", "brotli", "nt-time", "util"] }
+sha2 = "0.11.3"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+tar = "0.4.47"
+walkdir = "3.1.1"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto", "lzma", "xz", "ppmd", "chrono", "nt-time"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
